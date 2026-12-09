@@ -10,13 +10,17 @@ import (
 	"github.com/Argon573/template/internal/domain/trip"
 )
 
-func New(repo tripRepository, tx txManager, log logger, metrics metrics) *Usecase {
-	return &Usecase{
+func New(repo tripRepository, tx txManager, log logger, metrics metrics, publishers ...eventPublisher) *Usecase {
+	usecase := &Usecase{
 		repo:    repo,
 		tx:      tx,
 		log:     log,
 		metrics: metrics,
 	}
+	if len(publishers) > 0 {
+		usecase.publisher = publishers[0]
+	}
+	return usecase
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (*trip.Trip, error) {
@@ -57,6 +61,14 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (*trip.Trip, error)
 
 	u.metrics.IncCompleted(ctx)
 	u.log.InfoContext(ctx, "trip completed", "trip_id", result.ID.String())
+	if u.publisher != nil {
+		if err := u.publisher.PublishTripCompleted(ctx, *result); err != nil {
+			u.log.ErrorContext(ctx, "trip completed event publish failed",
+				"trip_id", result.ID.String(),
+				"error", err,
+			)
+		}
+	}
 
 	return result, nil
 }

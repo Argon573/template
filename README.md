@@ -39,7 +39,7 @@ go install go.uber.org/mock/mockgen@v0.6.0
 make generate
 ```
 
-`make generate` собирает OpenAPI-сервер (`oapi-codegen` через `go tool`) и моки (`go generate` → `mockgen`).
+`make generate` собирает OpenAPI-сервер, protobuf-клиенты и серверы, а также моки. Для protobuf нужен `protoc`; плагины запускаются из `go.mod` через `go tool`.
 
 ## Makefile
 
@@ -71,6 +71,7 @@ docker run --rm -p 8080:8080 \
 | Переменная | Назначение |
 |---|---|
 | `HTTP_ADDR` | адрес HTTP-сервера |
+| `GRPC_ADDR` | адрес gRPC-сервера |
 | `LOG_LEVEL` | уровень логов |
 | `SHUTDOWN_TIMEOUT` | бюджет graceful shutdown |
 | `DATABASE_URL` | DSN PostgreSQL |
@@ -88,9 +89,42 @@ docker run --rm -p 8080:8080 \
 | `POSITION_STALE_AFTER` | сколько без координат считать поездку устаревшей |
 | `POSITION_WORKERS` | число воркеров пула |
 | `POSITION_QUEUE_SIZE` | ёмкость очереди задач на пуш |
-| `PUSH_HTTP_URL` | базовый URL Push Service |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service |
 | `PUSH_ADMIN_URL` | admin API заглушки (для ручных проверок) |
-| `PUSH_REQUEST_TIMEOUT` | таймаут HTTP-вызова Push Service |
+| `PUSH_REQUEST_TIMEOUT` | таймаут gRPC-вызова Push Service |
+| `BROKER_BROKERS` | Kafka-брокеры через запятую |
+| `TRIP_EVENTS_TOPIC` | топик событий поездок |
+| `TRIP_COMMANDS_TOPIC` | топик команд поездок |
+| `TRIP_COMMANDS_DLQ_TOPIC` | DLQ команд поездок |
+| `CONSUMER_GROUP` | consumer group команд |
+
+## gRPC API
+
+Сервис слушает `GRPC_ADDR`, работает над теми же usecase, что и HTTP, и включает health service и reflection.
+
+- `CreateTrip`
+- `GetTrip`
+- `FinishTrip`
+- `AddPosition`
+- `ListPositions`
+
+| Доменная ошибка | gRPC-код |
+|---|---|
+| ошибка валидации | `INVALID_ARGUMENT` |
+| `ErrTripNotFound` | `NOT_FOUND` |
+| `ErrTripCompleted` | `FAILED_PRECONDITION` |
+| `ErrDriverBusy` | `ALREADY_EXISTS` |
+| прочие ошибки | `INTERNAL` |
+
+## Kafka
+
+`trip.events.v1` получает `TripCompletedEvent` в JSON. Ключ сообщения — `trip_id`. Заголовки: `event_type=trip.completed`, `event_id`, `content-type=application/json`. `event_id` одинаков в заголовке и теле.
+
+`trip.commands.v1` принимает `CreateTripCommand` в JSON. Ключ — `driver_id`, consumer group — `trip-service`. Оффсет коммитится вручную после обработки. Создание поездки и запись `command_id` в `processed_commands` выполняются в одной транзакции. Повторный `command_id` коммитится как `duplicate` без второй поездки.
+
+Необрабатываемая команда публикуется без изменения тела и ключа в `trip.commands.v1.dlq` с заголовками `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at`. После успешной записи в DLQ исходный оффсет коммитится, поэтому битое сообщение не блокирует партицию. Партиции обрабатываются независимо, порядок внутри каждой сохраняется.
+
+Событие завершения публикуется после коммита транзакции поездки. При сбое процесса или Kafka между коммитом БД и успешным publish событие теряется; ошибка логируется и учитывается метрикой, но HTTP и gRPC по-прежнему возвращают успешное завершение. Это окно устраняется transactional outbox.
 
 ## Опрос устаревших поездок
 
@@ -103,7 +137,7 @@ docker run --rm -p 8080:8080 \
 
 При исчерпании очереди новая задача **не блокирует сканер**: растут `tripgo.stale_checks{result=dropped}` и `tripgo.position_requests{result=dropped}`, в лог пишется `Warn`. Поездка не теряется — на следующем тике снова попадёт в выборку (отметку об отправке не храним, пауза между пушами = `POSITION_CHECK_INTERVAL`).
 
-Остановка: HTTP → сканер → доработка очереди воркерами → HTTP-клиент и пул БД, в бюджете `SHUTDOWN_TIMEOUT`.
+Остановка: HTTP и gRPC → consumer → сканер и доработка очереди воркерами → клиенты и пул БД, в бюджете `SHUTDOWN_TIMEOUT`.
 
 ## Архитектура
 
@@ -113,12 +147,15 @@ docker run --rm -p 8080:8080 \
 cmd/service              → читает конфиг, зовёт container.New, ждёт сигнал
 internal/container       → сборка зависимостей
 internal/http            → транспорт: хендлеры, middleware, маппинг ошибок
+internal/grpc            → gRPC-транспорт, interceptors, маппинг ошибок
+internal/consumer        → Kafka consumer команд и DLQ
+internal/messaging       → producer событий завершения
 internal/usecase         → сценарии (create/get/finish/positions)
 internal/domain/trip     → правила поездки и доменные ошибки
 internal/repository      → PostgreSQL
 internal/worker/positions → сканер + очередь + worker pool
-internal/gateway/push    → HTTP-гейтвей в Push Service
-internal/infra           → пул БД, транзакции, OpenTelemetry + slog
+internal/gateway/push    → gRPC-гейтвей в Push Service
+internal/infra           → PostgreSQL, Kafka, транзакции, OpenTelemetry + slog
 ```
 
 Зависимости направлены внутрь: HTTP и repository знают про usecase/domain, usecase знает про domain, domain никого не импортирует.

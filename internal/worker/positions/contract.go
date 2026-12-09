@@ -35,13 +35,13 @@ type (
 		DecWorkersActive(ctx context.Context)
 	}
 
-	ticker interface {
+	Ticker interface {
 		C() <-chan time.Time
 		Stop()
 	}
 
 	tickerFactory interface {
-		NewTicker(d time.Duration) ticker
+		NewTicker(d time.Duration) Ticker
 	}
 
 	clock interface {

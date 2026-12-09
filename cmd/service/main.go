@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,15 +26,29 @@ func main() {
 		log.Fatalf("container: %v", err)
 	}
 
+	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		_ = c.Close(context.Background())
+		log.Fatalf("grpc listen: %v", err)
+	}
+
 	ctx, stop := signal.NotifyContext(rootCtx, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	c.Logger.InfoContext(ctx, "service starting", "addr", cfg.HTTPAddr)
+	c.Logger.InfoContext(ctx, "service starting", "http_addr", cfg.HTTPAddr, "grpc_addr", cfg.GRPCAddr)
 	c.Worker.Start(ctx)
+	c.Consumer.Start(ctx)
 
 	go func() {
 		if err := c.HTTPServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			c.Logger.ErrorContext(ctx, "server failed", "error", err.Error())
+			stop()
+		}
+	}()
+
+	go func() {
+		if err := c.GRPCServer.Serve(grpcListener); err != nil {
+			c.Logger.ErrorContext(ctx, "grpc server failed", "error", err.Error())
 			stop()
 		}
 	}()
@@ -50,6 +65,13 @@ func main() {
 		c.Logger.InfoContext(shutdownCtx, "http server stopped")
 	}
 
+	if err := c.GRPCServer.GracefulStop(shutdownCtx); err != nil {
+		c.Logger.ErrorContext(shutdownCtx, "grpc server shutdown failed", "error", err.Error())
+	} else {
+		c.Logger.InfoContext(shutdownCtx, "grpc server stopped")
+	}
+
+	c.Consumer.Stop(shutdownCtx)
 	c.Worker.Stop(shutdownCtx)
 
 	if err := c.Close(shutdownCtx); err != nil {
