@@ -11,7 +11,7 @@ func (t *realTicker) Stop()               { t.t.Stop() }
 
 type realTickerFactory struct{}
 
-func (realTickerFactory) NewTicker(d time.Duration) ticker {
+func (realTickerFactory) NewTicker(d time.Duration) Ticker {
 	return &realTicker{t: time.NewTicker(d)}
 }
 

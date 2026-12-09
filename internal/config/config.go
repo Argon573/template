@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -11,6 +12,7 @@ import (
 
 type Config struct {
 	HTTPAddr                string
+	GRPCAddr                string
 	LogLevel                string
 	ShutdownTimeout         time.Duration
 	DatabaseURL             string
@@ -28,8 +30,24 @@ type Config struct {
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int
 	PositionQueueSize     int
-	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+	BrokerBrokers         []string
+	TripEventsTopic       string
+	TripCommandsTopic     string
+	TripCommandsDLQTopic  string
+	ConsumerGroup         string
+}
+
+type transportConfig struct {
+	grpcAddr             string
+	pushGRPCAddr         string
+	pushRequestTimeout   time.Duration
+	brokerBrokers        []string
+	tripEventsTopic      string
+	tripCommandsTopic    string
+	tripCommandsDLQTopic string
+	consumerGroup        string
 }
 
 func Load() (*Config, error) {
@@ -38,6 +56,10 @@ func Load() (*Config, error) {
 	httpAddr := os.Getenv("HTTP_ADDR")
 	if httpAddr == "" {
 		return nil, fmt.Errorf("HTTP_ADDR is required")
+	}
+	transport, err := loadTransportConfig()
+	if err != nil {
+		return nil, err
 	}
 
 	logLevel := os.Getenv("LOG_LEVEL")
@@ -144,21 +166,9 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("POSITION_QUEUE_SIZE must be > 0")
 	}
 
-	pushHTTPURL := os.Getenv("PUSH_HTTP_URL")
-	if pushHTTPURL == "" {
-		return nil, fmt.Errorf("PUSH_HTTP_URL is required")
-	}
-
-	pushTimeout, err := time.ParseDuration(os.Getenv("PUSH_REQUEST_TIMEOUT"))
-	if err != nil {
-		return nil, fmt.Errorf("PUSH_REQUEST_TIMEOUT: %w", err)
-	}
-	if pushTimeout <= 0 {
-		return nil, fmt.Errorf("PUSH_REQUEST_TIMEOUT must be > 0")
-	}
-
 	return &Config{
 		HTTPAddr:                httpAddr,
+		GRPCAddr:                transport.grpcAddr,
 		LogLevel:                logLevel,
 		ShutdownTimeout:         shutdownTimeout,
 		DatabaseURL:             databaseURL,
@@ -175,7 +185,64 @@ func Load() (*Config, error) {
 		PositionStaleAfter:      staleAfter,
 		PositionWorkers:         int(workers64),
 		PositionQueueSize:       int(queueSize64),
-		PushHTTPURL:             pushHTTPURL,
-		PushRequestTimeout:      pushTimeout,
+		PushGRPCAddr:            transport.pushGRPCAddr,
+		PushRequestTimeout:      transport.pushRequestTimeout,
+		BrokerBrokers:           transport.brokerBrokers,
+		TripEventsTopic:         transport.tripEventsTopic,
+		TripCommandsTopic:       transport.tripCommandsTopic,
+		TripCommandsDLQTopic:    transport.tripCommandsDLQTopic,
+		ConsumerGroup:           transport.consumerGroup,
 	}, nil
+}
+
+func loadTransportConfig() (transportConfig, error) {
+	var result transportConfig
+	result.grpcAddr = os.Getenv("GRPC_ADDR")
+	if result.grpcAddr == "" {
+		return result, fmt.Errorf("GRPC_ADDR is required")
+	}
+	result.pushGRPCAddr = os.Getenv("PUSH_GRPC_ADDR")
+	if result.pushGRPCAddr == "" {
+		return result, fmt.Errorf("PUSH_GRPC_ADDR is required")
+	}
+	pushTimeout, err := time.ParseDuration(os.Getenv("PUSH_REQUEST_TIMEOUT"))
+	if err != nil {
+		return result, fmt.Errorf("PUSH_REQUEST_TIMEOUT: %w", err)
+	}
+	if pushTimeout <= 0 {
+		return result, fmt.Errorf("PUSH_REQUEST_TIMEOUT must be > 0")
+	}
+	result.pushRequestTimeout = pushTimeout
+	result.brokerBrokers = splitNonEmpty(os.Getenv("BROKER_BROKERS"))
+	if len(result.brokerBrokers) == 0 {
+		return result, fmt.Errorf("BROKER_BROKERS is required")
+	}
+	result.tripEventsTopic = os.Getenv("TRIP_EVENTS_TOPIC")
+	if result.tripEventsTopic == "" {
+		return result, fmt.Errorf("TRIP_EVENTS_TOPIC is required")
+	}
+	result.tripCommandsTopic = os.Getenv("TRIP_COMMANDS_TOPIC")
+	if result.tripCommandsTopic == "" {
+		return result, fmt.Errorf("TRIP_COMMANDS_TOPIC is required")
+	}
+	result.tripCommandsDLQTopic = os.Getenv("TRIP_COMMANDS_DLQ_TOPIC")
+	if result.tripCommandsDLQTopic == "" {
+		return result, fmt.Errorf("TRIP_COMMANDS_DLQ_TOPIC is required")
+	}
+	result.consumerGroup = os.Getenv("CONSUMER_GROUP")
+	if result.consumerGroup == "" {
+		return result, fmt.Errorf("CONSUMER_GROUP is required")
+	}
+	return result, nil
+}
+
+func splitNonEmpty(value string) []string {
+	parts := strings.Split(value, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }

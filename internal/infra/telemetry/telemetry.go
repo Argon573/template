@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -30,12 +31,14 @@ type Config struct {
 }
 
 type Provider struct {
-	Logger          *slog.Logger
-	TracerProvider  *sdktrace.TracerProvider
-	MeterProvider   *sdkmetric.MeterProvider
-	TripMetrics     *TripMetrics
-	HTTPMetrics     *HTTPMetrics
-	PositionMetrics *PositionMetrics
+	Logger           *slog.Logger
+	TracerProvider   *sdktrace.TracerProvider
+	MeterProvider    *sdkmetric.MeterProvider
+	TripMetrics      *TripMetrics
+	HTTPMetrics      *HTTPMetrics
+	PositionMetrics  *PositionMetrics
+	RPCMetrics       *RPCMetrics
+	MessagingMetrics *MessagingMetrics
 }
 
 type TripMetrics struct {
@@ -141,6 +144,10 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 	}
 	tp := sdktrace.NewTracerProvider(tpOpts...)
 	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
 
 	metricExporter, err := otlpmetrichttp.New(ctx,
 		otlpmetrichttp.WithEndpoint(endpoint),
@@ -239,6 +246,13 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("create workers.active metric: %w", err)
 	}
 
+	rpcMetrics, messagingMetrics, err := newLab4Metrics(meter)
+	if err != nil {
+		_ = mp.Shutdown(ctx)
+		_ = tp.Shutdown(ctx)
+		return nil, err
+	}
+
 	slog.SetDefault(logger)
 
 	return &Provider{
@@ -252,7 +266,9 @@ func New(ctx context.Context, cfg Config) (*Provider, error) {
 		HTTPMetrics: &HTTPMetrics{
 			Active: active,
 		},
-		PositionMetrics: posMetrics,
+		PositionMetrics:  posMetrics,
+		RPCMetrics:       rpcMetrics,
+		MessagingMetrics: messagingMetrics,
 	}, nil
 }
 

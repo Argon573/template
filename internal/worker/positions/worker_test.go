@@ -305,7 +305,7 @@ type manualTickerFactory struct {
 	ticker *manualTicker
 }
 
-func (f manualTickerFactory) NewTicker(time.Duration) ticker { return f.ticker }
+func (f manualTickerFactory) NewTicker(time.Duration) Ticker { return f.ticker }
 
 func TestScanner_EnqueueFromRepo(t *testing.T) {
 	t.Parallel()

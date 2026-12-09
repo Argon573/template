@@ -1,111 +1,93 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/Argon573/template/internal/generated/push/v1"
 )
 
 type Config struct {
-	BaseURL string
+	Address string
 	Timeout time.Duration
 }
 
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
+	conn    *grpc.ClientConn
+	client  pushv1.PushServiceClient
+	timeout time.Duration
+	log     logger
+	metrics metrics
 }
 
-func New(cfg Config) *Client {
-	return &Client{
-		baseURL: cfg.BaseURL,
-		httpClient: &http.Client{
-			Timeout: cfg.Timeout,
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				MaxIdleConns:          100,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
-			},
-		},
+type logger interface {
+	WarnContext(ctx context.Context, msg string, args ...any)
+	ErrorContext(ctx context.Context, msg string, args ...any)
+}
+
+type metrics interface {
+	RecordClientDuration(ctx context.Context, method, status string, seconds float64)
+}
+
+func New(cfg Config, log logger, metrics metrics) (*Client, error) {
+	conn, err := grpc.NewClient(
+		cfg.Address,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create push grpc client: %w", err)
 	}
-}
-
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data"`
+	return &Client{
+		conn:    conn,
+		client:  pushv1.NewPushServiceClient(conn),
+		timeout: cfg.Timeout,
+		log:     log,
+		metrics: metrics,
+	}, nil
 }
 
 func (c *Client) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID) error {
-	ctx, span := otel.Tracer("github.com/Argon573/template/internal/gateway/push").Start(
-		ctx,
-		"push.RequestPosition",
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(
-			attribute.String("peer.service", "push-service"),
-			attribute.String("trip.id", tripID.String()),
-			attribute.String("push.kind", "REQUEST_POSITION"),
-		),
-	)
-	defer span.End()
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 
-	body, err := json.Marshal(pushRequest{
-		RequestID:   uuid.New().String(),
-		RecipientID: driverID.String(),
-		Kind:        "REQUEST_POSITION",
+	started := time.Now()
+	_, err := c.client.SendPush(callCtx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data: map[string]string{
 			"trip_id": tripID.String(),
 		},
 	})
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return fmt.Errorf("marshal push request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/push", bytes.NewReader(body))
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return fmt.Errorf("create push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return fmt.Errorf("push transport: %w", err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	code := status.Code(err)
+	c.metrics.RecordClientDuration(ctx, "SendPush", code.String(), time.Since(started).Seconds())
+	if err == nil {
 		return nil
 	}
 
-	err = fmt.Errorf("push server error: status %d", resp.StatusCode)
-	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		err = fmt.Errorf("push client error: status %d", resp.StatusCode)
+	args := []any{"grpc_code", code.String(), "trip_id", tripID.String(), "error", err}
+	switch code {
+	case codes.Unavailable:
+		c.log.WarnContext(ctx, "push service unavailable", args...)
+	case codes.DeadlineExceeded:
+		c.log.WarnContext(ctx, "push request deadline exceeded", args...)
+	case codes.ResourceExhausted:
+		c.log.WarnContext(ctx, "push service resource exhausted", args...)
+	default:
+		c.log.ErrorContext(ctx, "push request failed", args...)
 	}
-	span.RecordError(err)
-	span.SetStatus(codes.Error, err.Error())
-	return err
+	return fmt.Errorf("send push: %w", err)
 }
 
-func (c *Client) Close() {
-	c.httpClient.CloseIdleConnections()
+func (c *Client) Close() error {
+	return c.conn.Close()
 }

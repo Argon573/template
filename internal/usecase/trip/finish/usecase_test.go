@@ -13,6 +13,14 @@ import (
 	"github.com/Argon573/template/internal/usecase/trip/finish"
 )
 
+type publisherStub struct {
+	err error
+}
+
+func (s publisherStub) PublishTripCompleted(context.Context, trip.Trip) error {
+	return s.err
+}
+
 func TestExecute_Success(t *testing.T) {
 	t.Parallel()
 
@@ -91,5 +99,44 @@ func TestExecute_AlreadyCompleted(t *testing.T) {
 	}
 	if got != nil {
 		t.Fatalf("expected nil trip, got %+v", got)
+	}
+}
+
+func TestExecute_PublishFailureDoesNotFail(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	repo := NewMocktripRepository(ctrl)
+	tx := NewMocktxManager(ctrl)
+	log := NewMocklogger(ctrl)
+	metrics := NewMockmetrics(ctrl)
+	tripID := uuid.New()
+	active := &trip.Trip{
+		ID:        tripID,
+		UserID:    uuid.New(),
+		DriverID:  uuid.New(),
+		Status:    trip.StatusActive,
+		StartedAt: time.Now().UTC(),
+	}
+
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		},
+	)
+	repo.EXPECT().Get(gomock.Any(), tripID).Return(active, nil)
+	repo.EXPECT().Save(gomock.Any(), gomock.Any()).Return(nil)
+	repo.EXPECT().SaveStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	metrics.EXPECT().IncCompleted(gomock.Any())
+	log.EXPECT().InfoContext(gomock.Any(), "trip completed", gomock.Any(), gomock.Any())
+	log.EXPECT().ErrorContext(gomock.Any(), "trip completed event publish failed", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+
+	uc := finish.New(repo, tx, log, metrics, publisherStub{err: errors.New("broker unavailable")})
+	result, err := uc.Execute(context.Background(), tripID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result == nil || result.Status != trip.StatusCompleted {
+		t.Fatalf("unexpected result: %+v", result)
 	}
 }
